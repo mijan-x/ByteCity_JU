@@ -3,12 +3,13 @@
 Each rule text is compiled independently and in parallel, cached by text, and the
 model's JSON is checked structurally (and numerically against the text) before use.
 
-Env vars:
-  LLM_PROVIDER   anthropic | openai            (default: anthropic)
-  LLM_MODEL      model id                      (default per provider below)
-  ANTHROPIC_API_KEY / OPENAI_API_KEY
-  ANTHROPIC_BASE_URL / OPENAI_BASE_URL         (optional)
+Env vars (or a local .env file next to the repo root, which is git-ignored):
+  LLM_PROVIDER   anthropic | cerebras | openai (default: anthropic)
+  LLM_MODEL      model id (default per provider; Cerebras falls back to a listed model)
+  CEREBRAS_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY
   COMPILE_TIMEOUT_S                            (default 6.0)
+
+NEVER put a key in the code: the repo becomes public at 10:05 PM.
 """
 import asyncio
 import json
@@ -23,9 +24,28 @@ from .validation import DECISIONS, REASONS
 
 log = logging.getLogger("compiler")
 
+
+def _load_dotenv():
+    """Minimal .env loader (repo root). Real env vars win."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+    if not os.path.exists(path):
+        return
+    for line in open(path, encoding="utf-8"):
+        line = line.split("#", 1)[0].strip()
+        if "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+
 PROVIDER = os.environ.get("LLM_PROVIDER", "anthropic").lower()
-DEFAULT_MODELS = {"anthropic": "claude-sonnet-5-5", "openai": "gpt-4.1"}
-MODEL = os.environ.get("LLM_MODEL", DEFAULT_MODELS.get(PROVIDER, ""))
+DEFAULT_MODELS = {"cerebras": "gpt-oss-120b", "anthropic": "claude-haiku-5-5", "openai": "gpt-4.1"}
+MODEL = (os.environ.get("LLM_MODEL") or os.environ.get(f"{PROVIDER.upper()}_MODEL")
+         or DEFAULT_MODELS.get(PROVIDER, ""))
+# Preference order if the configured Cerebras model is not served.
+CEREBRAS_PREFERENCE = ["gpt-oss-120b", "qwen-3-235b-a22b-instruct-2507", "zai-glm-4.6",
+                       "llama-3.3-70b", "qwen-3-32b", "llama-4-maverick-17b-128e-instruct"]
 COMPILE_TIMEOUT_S = float(os.environ.get("COMPILE_TIMEOUT_S", "6.0"))
 
 
@@ -192,17 +212,30 @@ def _http():
     return _client
 
 
+_ANTHROPIC_TEMPERATURE_OK = True
+
+
 async def _ask_anthropic(text, timeout):
+    global _ANTHROPIC_TEMPERATURE_OK
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
     base = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
-    r = await _http().post(
-        f"{base}/v1/messages",
-        headers={"x-api-key": os.environ.get("ANTHROPIC_API_KEY", ""),
-                 "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json={"model": MODEL, "max_tokens": 1500, "temperature": 0,
-              "system": [{"type": "text", "text": SYSTEM_PROMPT,
-                          "cache_control": {"type": "ephemeral"}}],
-              "messages": [{"role": "user", "content": f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"}]},
-        timeout=timeout)
+    for _ in range(2):
+        body = {"model": MODEL, "max_tokens": 2000,
+                "system": [{"type": "text", "text": SYSTEM_PROMPT,
+                            "cache_control": {"type": "ephemeral"}}],
+                "messages": [{"role": "user", "content": f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"}]}
+        if _ANTHROPIC_TEMPERATURE_OK:
+            body["temperature"] = 0
+        r = await _http().post(
+            f"{base}/v1/messages",
+            headers={"x-api-key": os.environ.get("ANTHROPIC_API_KEY", ""),
+                     "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json=body, timeout=max(0.5, end - loop.time()))
+        if r.status_code == 400 and "temperature" in r.text and _ANTHROPIC_TEMPERATURE_OK:
+            _ANTHROPIC_TEMPERATURE_OK = False
+            continue
+        break
     r.raise_for_status()
     data = r.json()
     return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
@@ -228,11 +261,50 @@ if os.environ.get("COMPILER_MOCK_FILE"):          # tests only: {text: compiled-
         _MOCK = json.load(fh)
 
 
+async def _pick_cerebras_model(timeout):
+    """Called when the configured model is rejected: choose the best served model."""
+    global MODEL
+    r = await _http().get("https://api.cerebras.ai/v1/models",
+                          headers={"Authorization": f"Bearer {os.environ.get('CEREBRAS_API_KEY', '')}"},
+                          timeout=timeout)
+    r.raise_for_status()
+    served = [m["id"] for m in r.json().get("data", [])]
+    for m in CEREBRAS_PREFERENCE:
+        if m in served:
+            MODEL = m
+            break
+    else:
+        if served:
+            MODEL = served[0]
+    log.warning("Cerebras model switched to %s (served: %s)", MODEL, served)
+
+
+async def _ask_cerebras(text, timeout):
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    for attempt in range(2):
+        r = await _http().post(
+            "https://api.cerebras.ai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {os.environ.get('CEREBRAS_API_KEY', '')}"},
+            json={"model": MODEL, "temperature": 0, "max_tokens": 4096,
+                  "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                               {"role": "user", "content": f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"}]},
+            timeout=max(0.5, end - loop.time()))
+        if r.status_code in (400, 404) and attempt == 0 and "model" in r.text.lower():
+            await _pick_cerebras_model(max(0.5, end - loop.time()))
+            continue
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"]
+    raise CompileError("no usable Cerebras model")
+
+
 async def _ask(text, timeout):
     if _MOCK is not None:
         if text not in _MOCK:
             raise CompileError("mock has no entry for this text")
         return json.dumps(_MOCK[text])
+    if PROVIDER == "cerebras":
+        return await _ask_cerebras(text, timeout)
     if PROVIDER == "openai":
         return await _ask_openai(text, timeout)
     return await _ask_anthropic(text, timeout)

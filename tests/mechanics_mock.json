@@ -1,0 +1,4 @@
+{
+ "TEST: decline and freeze when amount is 5000 or more": {"when":{"fact":"event.amount","op":"gte","value":5000},"decision":"DECLINE","reason":"MULE_ACTIVITY","freeze":true,"stop":true},
+ "TEST: hold when amount is 1000 or more": {"when":{"fact":"event.amount","op":"gte","value":1000},"decision":"HOLD","reason":"SOCIAL_ENGINEERING_SCAM","freeze":false,"stop":false}
+}

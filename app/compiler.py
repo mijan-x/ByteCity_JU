@@ -148,8 +148,12 @@ def _check_condition(c, depth=0):
                 not isinstance(c.get("value"), int) or isinstance(c.get("value"), bool)):
             raise CompileError("numeric operator needs an integer")
         f = c["fact"]
+        # Only published keyword-table facts are valid.  In particular, do not
+        # accept arbitrary event.* paths: the rule language defines a closed
+        # set of event fields, and anything outside it must be represented as
+        # undefined.* (which evaluates as a missing fact).
         known = f in EVENT_FIELDS or f in BUILTIN_FACTS or f in FEATURES
-        if not known and not f.startswith("undefined.") and not f.startswith("event."):
+        if not known and not f.startswith("undefined."):
             raise CompileError(f"unknown fact {f}")
     else:
         raise CompileError("unrecognised node")
